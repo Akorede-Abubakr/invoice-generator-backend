@@ -1,6 +1,6 @@
 import { createClient, type User } from '@supabase/supabase-js'
 import type { CreateResult, Dependencies, IssueResult, SignIn } from './app.ts'
-import type { InvoiceDocument, StoredReceipt, Vendor } from './documents.ts'
+import type { InvoiceDocument, ReceiptSummary, StoredReceipt, Vendor } from './documents.ts'
 
 function readVendor(user: User): Vendor {
   const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : undefined)
@@ -12,6 +12,9 @@ function readVendor(user: User): Vendor {
     since: user.created_at,
   }
 }
+
+/** Quotes a search text for a PostgREST filter, so that nothing in it acts as a wildcard or syntax. */
+const contains = (text: string) => `"${`%${text.replace(/[\\%_]/g, '\\$&')}%`.replace(/["\\]/g, '\\$&')}"`
 
 export function supabaseServices(url: string, secretKey: string): Omit<Dependencies, 'allowedOrigins'> {
   const supabase = createClient(url, secretKey, { auth: { persistSession: false, autoRefreshToken: false } })
@@ -41,6 +44,30 @@ export function supabaseServices(url: string, secretKey: string): Omit<Dependenc
           .select('vendor, document, issuedAt:issued_at')
           .eq('id', id)
           .maybeSingle<StoredReceipt>()
+        if (error) throw error
+        return data
+      },
+      async findOwn(userId, id) {
+        const { data, error } = await supabase
+          .from('receipts')
+          .select('vendor, document, issuedAt:issued_at')
+          .eq('id', id)
+          .eq('user_id', userId)
+          .maybeSingle<StoredReceipt>()
+        if (error) throw error
+        return data
+      },
+      async list(userId, search, offset, limit) {
+        let query = supabase
+          .from('receipts')
+          .select('id, number:document->>number, customer:document->>to, paidOn:document->>paidOn, currency:document->>currency, total')
+          .eq('user_id', userId)
+        if (search) query = query.or(`document->>number.ilike.${contains(search)},document->>to.ilike.${contains(search)}`)
+        const { data, error } = await query
+          .order('issued_at', { ascending: false })
+          .order('id')
+          .range(offset, offset + limit - 1)
+          .overrideTypes<ReceiptSummary[], { merge: false }>()
         if (error) throw error
         return data
       },

@@ -17,6 +17,8 @@ const server = createApp({
     issue: async ({ userId, vendor }, document, invoiceId) =>
       (await db.query<IssueResult>('select status, receipt_id as "receiptId" from public.issue_receipt($1, $2, $3, $4)', [userId, vendor, document, invoiceId])).rows[0],
     find: () => assert.fail(),
+    findOwn: () => assert.fail(),
+    list: () => assert.fail(),
   },
   invoices: {
     create: async (userId, document) =>

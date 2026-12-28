@@ -13,15 +13,18 @@ export type InvoiceDocument = BaseDocument & { issued: string; due: string; paym
 export type ReceiptDocument = BaseDocument & {
   paidOn: string
   method: string
-  /** Paths in the receipt-photos bucket. */
+  /** `photo` is a path in the receipt-photos bucket. */
+  items: { description: string; quantity: string; price: string; photo?: string }[]
+  /** Photos of receipts from before each item had its own. */
   photos: string[]
 }
 
 export type StoredReceipt = { vendor: Vendor; document: ReceiptDocument; issuedAt: string }
+export type ReceiptSummary = { id: string; number: string; customer: string; paidOn: string; currency: string; total: number }
 export type StoredInvoice = { document: InvoiceDocument; status: 'unpaid' | 'paid' | 'cancelled' }
 
 const MAX_ITEMS = 100
-const MAX_PHOTOS = 4
+const MAX_PHOTOS = 20
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 const UUID_PATTERN = new RegExp(`^${UUID}$`)
 export const isId = (value: string) => UUID_PATTERN.test(value)
@@ -93,11 +96,20 @@ export function parseReceipt(body: unknown, userId: string): Parsed<ReceiptDocum
 
   // Only photos from the vendor's own folder.
   const photoPath = new RegExp(`^${userId}/${UUID}\\.jpg$`)
+  const isPhoto = (path: unknown): path is string => typeof path === 'string' && photoPath.test(path)
   const photos = body.photos ?? []
-  if (!Array.isArray(photos) || photos.length > MAX_PHOTOS || !photos.every((path) => typeof path === 'string' && photoPath.test(path)))
+  // parseBase has checked that these are the same items, in the same order.
+  const itemPhotos = (body.items as Record<string, unknown>[]).map((item) => item.photo ?? null)
+  const count = itemPhotos.filter((path) => path !== null).length
+  if (count > MAX_PHOTOS) return { error: `A receipt can have up to ${MAX_PHOTOS} photos.` }
+  if (!Array.isArray(photos) || photos.length > MAX_PHOTOS || !photos.every(isPhoto) || !itemPhotos.every((path) => path === null || isPhoto(path)))
     return { error: 'The product photos weren’t valid.' }
 
-  return { document: { ...base.document, paidOn: body.paidOn, method, photos } }
+  const items = base.document.items.map((item, index) => {
+    const photo = itemPhotos[index]
+    return photo ? { ...item, photo } : item
+  })
+  return { document: { ...base.document, items, paidOn: body.paidOn, method, photos } }
 }
 
 /** "Ada Obi" becomes "A•• O••": enough to compare with the paper, without publishing the name. */

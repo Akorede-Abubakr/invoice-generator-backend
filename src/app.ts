@@ -2,7 +2,7 @@ import cors from 'cors'
 import express, { type ErrorRequestHandler, type Request, type RequestHandler } from 'express'
 import {
   isDate, isId, parseInvoice, parseReceipt, publicReceipt,
-  type InvoiceDocument, type ReceiptDocument, type StoredInvoice, type StoredReceipt, type Vendor,
+  type InvoiceDocument, type ReceiptDocument, type ReceiptSummary, type StoredInvoice, type StoredReceipt, type Vendor,
 } from './documents.ts'
 
 /** The signed-in user a request comes from. */
@@ -16,6 +16,9 @@ export type Dependencies = {
   receipts: {
     issue: (signIn: SignIn, document: ReceiptDocument, invoiceId: string | null) => Promise<IssueResult>
     find: (id: string) => Promise<StoredReceipt | null>
+    findOwn: (userId: string, id: string) => Promise<StoredReceipt | null>
+    /** The newest first. `search` looks in the number and the customer's name. */
+    list: (userId: string, search: string, offset: number, limit: number) => Promise<ReceiptSummary[]>
   }
   invoices: {
     create: (userId: string, document: InvoiceDocument) => Promise<CreateResult>
@@ -28,6 +31,7 @@ export type Dependencies = {
   allowedOrigins: string[]
 }
 
+const PAGE_SIZE = 30
 const LIMITED = 'You’ve created a lot in the last hour. Try again later.'
 
 export function createApp({ authenticate, receipts, invoices, overview, allowedOrigins }: Dependencies) {
@@ -84,6 +88,24 @@ export function createApp({ authenticate, receipts, invoices, overview, allowedO
     if (status === 'created') res.status(201).json({ id: receiptId })
     else if (status === 'closed') res.status(409).json({ error: 'This invoice is already paid or cancelled.' })
     else res.status(429).json({ error: LIMITED })
+  })
+
+  app.get('/api/receipts', requireSignIn, async (req, res) => {
+    const { search = '', offset = '0' } = req.query
+    if (typeof search !== 'string' || search.length > 80 || typeof offset !== 'string' || !/^\d{1,6}$/.test(offset)) {
+      res.status(400).json({ error: 'The search wasn’t valid.' })
+      return
+    }
+    // One more than a page tells whether there is a next one.
+    const found = await receipts.list(signIns.get(req)!.userId, search.trim(), Number(offset), PAGE_SIZE + 1)
+    res.json({ receipts: found.slice(0, PAGE_SIZE), hasMore: found.length > PAGE_SIZE })
+  })
+
+  // The vendor's own copy, with the customer's full name.
+  app.get('/api/receipts/:id/own', requireSignIn, async (req: Request<{ id: string }>, res) => {
+    const receipt = isId(req.params.id) ? await receipts.findOwn(signIns.get(req as Request)!.userId, req.params.id) : null
+    if (receipt) res.json(receipt)
+    else res.status(404).json({ error: 'You have no receipt at this address.' })
   })
 
   app.post('/api/invoices', requireSignIn, async (req, res) => {
