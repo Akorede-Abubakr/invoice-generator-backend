@@ -1,17 +1,19 @@
-import { createClient } from '@supabase/supabase-js'
-import { Resend } from 'resend'
-import type { Dependencies, SignIn, StartResult, VerifyResult } from './app.ts'
+import { createClient, type User } from '@supabase/supabase-js'
+import type { CreateResult, Dependencies, IssueResult, SignIn } from './app.ts'
+import type { InvoiceDocument, StoredReceipt, Vendor } from './documents.ts'
 
-function readSessionId(accessToken: string): string | undefined {
-  try {
-    const payload = JSON.parse(Buffer.from(accessToken.split('.')[1], 'base64url').toString())
-    return typeof payload.session_id === 'string' ? payload.session_id : undefined
-  } catch {
-    return undefined
+function readVendor(user: User): Vendor {
+  const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : undefined)
+  const meta = user.user_metadata
+  const logoPath = text(meta.logo_path)
+  return {
+    name: (text(meta.organization_name) ?? text(meta.full_name) ?? text(meta.name) ?? '').slice(0, 120),
+    logoPath: logoPath?.startsWith(`${user.id}/`) ? logoPath : null,
+    since: user.created_at,
   }
 }
 
-export function supabaseServices(url: string, secretKey: string): Pick<Dependencies, 'authenticate' | 'codes'> {
+export function supabaseServices(url: string, secretKey: string): Omit<Dependencies, 'allowedOrigins'> {
   const supabase = createClient(url, secretKey, { auth: { persistSession: false, autoRefreshToken: false } })
 
   return {
@@ -23,55 +25,57 @@ export function supabaseServices(url: string, secretKey: string): Pick<Dependenc
         if (error.status && error.status >= 400 && error.status < 500 && error.status !== 429) return null
         throw error
       }
-      const sessionId = readSessionId(accessToken)
-      if (!sessionId || !data.user.email) return null
-      return { sessionId, userId: data.user.id, email: data.user.email }
+      return { userId: data.user.id, vendor: readVendor(data.user) }
     },
-    codes: {
-      async start({ sessionId, userId }, hash, resend) {
+    receipts: {
+      async issue({ userId, vendor }, document, invoiceId) {
         const { data, error } = await supabase
-          .rpc('start_sign_in_code', { p_session: sessionId, p_user: userId, p_hash: hash, p_resend: resend })
-          .single<{ status: StartResult['status']; code_id: string | null; retry_after: number }>()
+          .rpc('issue_receipt', { p_user: userId, p_vendor: vendor, p_document: document, p_invoice: invoiceId })
+          .single<{ status: IssueResult['status']; receipt_id: string | null }>()
         if (error) throw error
-        return { status: data.status, codeId: data.code_id, retryAfter: data.retry_after }
+        return { status: data.status, receiptId: data.receipt_id }
       },
-      async verify({ sessionId, userId }, hash) {
-        const { data, error } = await supabase.rpc('verify_sign_in_code', { p_session: sessionId, p_user: userId, p_hash: hash })
+      async find(id) {
+        const { data, error } = await supabase
+          .from('receipts')
+          .select('vendor, document, issuedAt:issued_at')
+          .eq('id', id)
+          .maybeSingle<StoredReceipt>()
         if (error) throw error
-        return data as VerifyResult
-      },
-      async discard(codeId) {
-        const { error } = await supabase.from('sign_in_codes').delete().eq('id', codeId)
-        if (error) throw error
+        return data
       },
     },
-  }
-}
-
-export function resendMailer(apiKey: string, from: string): Dependencies['sendCode'] {
-  const resend = new Resend(apiKey)
-
-  return async ({ to, code, codeId }) => {
-    const { error } = await resend.emails.send(
-      {
-        from,
-        to: [to],
-        subject: `${code} is your sign-in code`,
-        text: `Your sign-in code for Invoice & Receipt Generator is ${code}.\n\nIt works for 10 minutes. Never share it with anyone.\n\nIf you didn't just sign in, someone else may know your password. Change it.`,
-        html: `
-<div style="background:#ffffff;padding:32px 16px;font-family:'Segoe UI',Arial,sans-serif;color:#12241f">
-  <div style="max-width:440px;margin:0 auto">
-    <p style="margin:0 0 24px;font-size:16px;font-weight:700;color:#17594a">Invoice &amp; Receipt Generator</p>
-    <h1 style="margin:0 0 16px;font-size:24px;line-height:1.25">Your sign-in code</h1>
-    <p style="margin:0 0 24px;padding:18px;background:#ffe28a;border-radius:8px;font-size:34px;font-weight:700;letter-spacing:8px;text-align:center">${code}</p>
-    <p style="margin:0 0 16px;font-size:16px;line-height:1.5">It works for 10 minutes. Never share it with anyone.</p>
-    <p style="margin:0;font-size:14px;line-height:1.5;color:#4d5f59">If you didn’t just sign in, someone else may know your password. Change it.</p>
-  </div>
-</div>`,
+    invoices: {
+      async create(userId, document) {
+        const { data, error } = await supabase
+          .rpc('create_invoice', { p_user: userId, p_document: document })
+          .single<{ status: CreateResult['status']; invoice_id: string | null }>()
+        if (error) throw error
+        return { status: data.status, invoiceId: data.invoice_id }
       },
-      { idempotencyKey: `sign-in-code/${codeId}` },
-    )
-    if (error) console.error(`Resend refused a sign-in code: ${error.name}: ${error.message}`)
-    return !error
+      async find(userId, id) {
+        const { data, error } = await supabase
+          .from('invoices')
+          .select('document, cancelled_at')
+          .eq('id', id)
+          .eq('user_id', userId)
+          .maybeSingle<{ document: InvoiceDocument; cancelled_at: string | null }>()
+        if (error) throw error
+        if (!data) return null
+        const receipt = await supabase.from('receipts').select('id').eq('invoice_id', id).maybeSingle()
+        if (receipt.error) throw receipt.error
+        return { document: data.document, status: data.cancelled_at ? 'cancelled' : receipt.data ? 'paid' : 'unpaid' }
+      },
+      async cancel(userId, id) {
+        const { data, error } = await supabase.rpc('cancel_invoice', { p_user: userId, p_invoice: id })
+        if (error) throw error
+        return data === true
+      },
+    },
+    async overview(userId, today) {
+      const { data, error } = await supabase.rpc('business_overview', { p_user: userId, p_today: today })
+      if (error) throw error
+      return data as unknown
+    },
   }
 }

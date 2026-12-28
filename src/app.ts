@@ -1,46 +1,51 @@
-import { createHmac, randomInt } from 'node:crypto'
 import cors from 'cors'
 import express, { type ErrorRequestHandler, type Request, type RequestHandler } from 'express'
+import {
+  isDate, isId, parseInvoice, parseReceipt, publicReceipt,
+  type InvoiceDocument, type ReceiptDocument, type StoredInvoice, type StoredReceipt, type Vendor,
+} from './documents.ts'
 
-/** One sign-in on one device. A new sign-in always has a new session id. */
-export type SignIn = { sessionId: string; userId: string; email: string }
-
-export type StartResult = {
-  status: 'verified' | 'active' | 'limited' | 'created'
-  codeId: string | null
-  retryAfter: number
-}
-export type VerifyResult = 'verified' | 'wrong' | 'locked' | 'expired'
+/** The signed-in user a request comes from. */
+export type SignIn = { userId: string; vendor: Vendor }
+export type IssueResult = { status: 'limited' | 'closed' | 'created'; receiptId: string | null }
+export type CreateResult = { status: 'limited' | 'created'; invoiceId: string | null }
 
 export type Dependencies = {
-  /** Returns the sign-in an access token belongs to, or null if the token is not valid. */
+  /** Returns the user an access token belongs to, or null if the token is not valid. */
   authenticate: (accessToken: string) => Promise<SignIn | null>
-  codes: {
-    start: (signIn: SignIn, hash: string, resend: boolean) => Promise<StartResult>
-    verify: (signIn: SignIn, hash: string) => Promise<VerifyResult>
-    discard: (codeId: string) => Promise<void>
+  receipts: {
+    issue: (signIn: SignIn, document: ReceiptDocument, invoiceId: string | null) => Promise<IssueResult>
+    find: (id: string) => Promise<StoredReceipt | null>
   }
-  /** Returns false if the email could not be sent. */
-  sendCode: (message: { to: string; code: string; codeId: string }) => Promise<boolean>
-  /** Keys the stored code hashes, so a database leak alone does not reveal codes. */
-  hashKey: string
+  invoices: {
+    create: (userId: string, document: InvoiceDocument) => Promise<CreateResult>
+    find: (userId: string, id: string) => Promise<StoredInvoice | null>
+    /** Returns false if it can't be cancelled, for example because it is paid. */
+    cancel: (userId: string, id: string) => Promise<boolean>
+  }
+  /** The dashboard's totals, up to a calendar date. The browser reads it as is. */
+  overview: (userId: string, today: string) => Promise<unknown>
   allowedOrigins: string[]
 }
 
-const VERIFY_ERRORS: Record<Exclude<VerifyResult, 'verified'>, string> = {
-  wrong: 'That code isn’t right. Check the email and try again.',
-  locked: 'Too many wrong codes. Send a new code to continue.',
-  expired: 'This code has expired. Send a new code to continue.',
-}
+const LIMITED = 'You’ve created a lot in the last hour. Try again later.'
 
-export function createApp({ authenticate, codes, sendCode, hashKey, allowedOrigins }: Dependencies) {
+export function createApp({ authenticate, receipts, invoices, overview, allowedOrigins }: Dependencies) {
   const app = express()
   app.disable('x-powered-by')
-  app.use(cors({ origin: allowedOrigins, methods: ['GET', 'POST'], maxAge: 600 }))
-  app.use(express.json({ limit: '1kb' }))
 
-  const hash = (signIn: SignIn, code: string) =>
-    createHmac('sha256', hashKey).update(`${signIn.sessionId}:${code}`).digest('hex')
+  // Looking up a receipt is public: whoever scans the QR code has no account.
+  // Registered before the CORS rule below, so any address may read it.
+  app.get('/api/receipts/:id', cors(), async (req, res) => {
+    res.set('Cache-Control', 'no-store')
+    const id = req.params.id.toLowerCase()
+    const receipt = isId(id) ? await receipts.find(id) : null
+    if (receipt) res.json(publicReceipt(receipt))
+    else res.status(404).json({ error: 'There is no receipt with this code.' })
+  })
+
+  app.use(cors({ origin: allowedOrigins, methods: ['GET', 'POST'], maxAge: 600 }))
+  app.use(express.json({ limit: '64kb' }))
 
   const signIns = new WeakMap<Request, SignIn>()
   const requireSignIn: RequestHandler = async (req, res, next) => {
@@ -59,42 +64,55 @@ export function createApp({ authenticate, codes, sendCode, hashKey, allowedOrigi
     res.json({ ok: true })
   })
 
-  // Safe to call on every page load: it only emails a code when none is waiting, or when
-  // `resend` is true and the last one is at least a minute old.
-  app.post('/api/otp/start', requireSignIn, async (req, res) => {
+  app.post('/api/receipts', requireSignIn, async (req, res) => {
     const signIn = signIns.get(req)!
-    const code = randomInt(1_000_000).toString().padStart(6, '0')
-    const { status, codeId, retryAfter } = await codes.start(signIn, hash(signIn, code), req.body?.resend === true)
-
-    if (status === 'limited') {
-      const minutes = Math.ceil(retryAfter / 60)
-      res.status(429).json({ error: `Too many codes requested. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.` })
+    if (!signIn.vendor.name) {
+      res.status(400).json({ error: 'Add your business name in Settings first.' })
       return
     }
-    if (status === 'created' && codeId) {
-      const sent = await sendCode({ to: signIn.email, code, codeId }).catch((error: unknown) => {
-        console.error('Sending a sign-in code failed:', error)
-        return false
-      })
-      if (!sent) {
-        await codes.discard(codeId) // so the user can try again straight away
-        res.status(502).json({ error: 'We couldn’t send your code. Try again in a moment.' })
-        return
-      }
+    const parsed = parseReceipt(req.body, signIn.userId)
+    if ('error' in parsed) {
+      res.status(400).json(parsed)
+      return
     }
-    res.json({ verified: status === 'verified', retryAfter })
+    const invoiceId: unknown = req.body.invoiceId ?? null
+    if (invoiceId !== null && !(typeof invoiceId === 'string' && isId(invoiceId))) {
+      res.status(400).json({ error: 'The receipt wasn’t valid.' })
+      return
+    }
+    const { status, receiptId } = await receipts.issue(signIn, parsed.document, invoiceId)
+    if (status === 'created') res.status(201).json({ id: receiptId })
+    else if (status === 'closed') res.status(409).json({ error: 'This invoice is already paid or cancelled.' })
+    else res.status(429).json({ error: LIMITED })
   })
 
-  app.post('/api/otp/verify', requireSignIn, async (req, res) => {
-    const signIn = signIns.get(req)!
-    const code: unknown = req.body?.code
-    if (typeof code !== 'string' || !/^\d{6}$/.test(code)) {
-      res.status(400).json({ error: 'Enter the 6-digit code from the email.' })
+  app.post('/api/invoices', requireSignIn, async (req, res) => {
+    const parsed = parseInvoice(req.body)
+    if ('error' in parsed) {
+      res.status(400).json(parsed)
       return
     }
-    const result = await codes.verify(signIn, hash(signIn, code))
-    if (result === 'verified') res.json({ verified: true })
-    else res.status(400).json({ error: VERIFY_ERRORS[result] })
+    const { status, invoiceId } = await invoices.create(signIns.get(req)!.userId, parsed.document)
+    if (status === 'created') res.status(201).json({ id: invoiceId })
+    else res.status(429).json({ error: LIMITED })
+  })
+
+  app.get('/api/invoices/:id', requireSignIn, async (req: Request<{ id: string }>, res) => {
+    const invoice = isId(req.params.id) ? await invoices.find(signIns.get(req as Request)!.userId, req.params.id) : null
+    if (invoice) res.json(invoice)
+    else res.status(404).json({ error: 'You have no invoice at this address.' })
+  })
+
+  app.post('/api/invoices/:id/cancel', requireSignIn, async (req: Request<{ id: string }>, res) => {
+    const done = isId(req.params.id) && (await invoices.cancel(signIns.get(req as Request)!.userId, req.params.id))
+    if (done) res.json({ cancelled: true })
+    else res.status(409).json({ error: 'This invoice is already paid or cancelled.' })
+  })
+
+  app.get('/api/overview', requireSignIn, async (req, res) => {
+    const { today } = req.query
+    if (isDate(today)) res.json(await overview(signIns.get(req)!.userId, today))
+    else res.status(400).json({ error: 'The date wasn’t valid.' })
   })
 
   const handleError: ErrorRequestHandler = (error, _req, res, next) => {
